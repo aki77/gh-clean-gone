@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+gh clean-gone - Delete local branches whose upstream is gone, and their worktrees.
+
+A branch is considered "gone" when its tracking remote branch has been deleted
+(shown as "[gone]" in `git branch -v`). This typically happens after a PR is
+merged and its branch is removed on the remote. Run `git fetch --prune` first
+to update the gone status.
+
+USAGE:
+  gh clean-gone [flags]
+
+FLAGS:
+  -n, --dry-run   Show what would be removed without deleting anything.
+  -h, --help      Show this help message.
+
+EXAMPLES:
+  git fetch --prune
+  gh clean-gone --dry-run   # preview
+  gh clean-gone             # delete
+EOF
+}
+
+dry_run=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run)
+      dry_run=true
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      echo >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+# Ensure we are inside a git repository.
+toplevel="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$toplevel" ]; then
+  echo "error: not a git repository" >&2
+  exit 1
+fi
+
+# Collect branches whose upstream is gone.
+# `grep` exits 1 when there are no matches; `|| true` keeps `set -e` happy.
+# Read into an array without `mapfile`, which is unavailable on bash 3.2 (macOS).
+branches=()
+while IFS= read -r line; do
+  [ -n "$line" ] && branches+=("$line")
+done < <(git branch -v | grep '\[gone\]' | sed 's/^[+* ]//' | awk '{print $1}' || true)
+
+if [ "${#branches[@]}" -eq 0 ]; then
+  echo "No [gone] branches found."
+  exit 0
+fi
+
+removed_branches=0
+removed_worktrees=0
+
+for branch in "${branches[@]}"; do
+  echo "Processing branch: $branch"
+
+  # Find a worktree associated with this branch (lines look like: <path> <sha> [<branch>]).
+  worktree="$(git worktree list | grep "\\[$branch\\]" | awk '{print $1}' || true)"
+  if [ -n "$worktree" ] && [ "$worktree" != "$toplevel" ]; then
+    if [ "$dry_run" = true ]; then
+      echo "  Would remove worktree: $worktree"
+    else
+      echo "  Removing worktree: $worktree"
+      git worktree remove --force "$worktree"
+    fi
+    removed_worktrees=$((removed_worktrees + 1))
+  fi
+
+  if [ "$dry_run" = true ]; then
+    echo "  Would delete branch: $branch"
+  else
+    echo "  Deleting branch: $branch"
+    git branch -D "$branch"
+  fi
+  removed_branches=$((removed_branches + 1))
+done
+
+echo
+if [ "$dry_run" = true ]; then
+  echo "Dry run: would delete $removed_branches branch(es) and $removed_worktrees worktree(s)."
+else
+  echo "Deleted $removed_branches branch(es) and $removed_worktrees worktree(s)."
+fi
